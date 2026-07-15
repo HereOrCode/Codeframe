@@ -13,6 +13,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TEMPLATE_DIR="${SCRIPT_DIR}/templates/pure-appkit"
+TEMPLATE_REPO_URL="https://github.com/HereOrCode/Codeframe.git"
+TEMPLATE_REPO_ZIP="https://github.com/HereOrCode/Codeframe/archive/refs/heads/main.zip"
 
 # Template identity tokens (must match files under templates/pure-appkit)
 T_PRODUCT="Xcode Code Template"
@@ -43,6 +45,8 @@ Usage:
   build_app [options]                    Named-parameter mode
 
 Create a pure-code macOS AppKit Xcode project from the local template.
+If templates/pure-appkit is missing, downloads it from GitHub first
+(progress is printed so the script does not appear stuck).
 
 Required (named mode):
   -n, --name NAME             Product Name (app / project display name)
@@ -266,6 +270,93 @@ EOF
   printf '\n'
 }
 
+# True when local pure-appkit template looks complete
+template_ok() {
+  [[ -f "$TEMPLATE_DIR/${T_PRODUCT}.xcodeproj/project.pbxproj" ]]
+}
+
+# Download templates from the official repo when missing (visible progress).
+ensure_template() {
+  if template_ok; then
+    return 0
+  fi
+
+  log "Template not found locally"
+  printf '    expected : %s\n' "$TEMPLATE_DIR"
+  log "Fetching template from ${TEMPLATE_REPO_URL}"
+
+  if [[ ! -w "$SCRIPT_DIR" ]]; then
+    die "Cannot install template: directory is not writable: $SCRIPT_DIR
+  Place templates/pure-appkit next to build_app, or clone the repo:
+    git clone ${TEMPLATE_REPO_URL}"
+  fi
+
+  local tmp src
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/codeframe-template.XXXXXX")"
+  # Clean up on success (RETURN) or die/exit (EXIT)
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmp'" EXIT RETURN
+
+  if command -v git >/dev/null 2>&1; then
+    printf '    method   : git shallow clone (depth=1)\n'
+    printf '    note     : network progress is shown below; may take a few seconds\n\n'
+    log "Cloning repository..."
+    if ! GIT_TERMINAL_PROMPT=0 \
+      git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 \
+      clone --depth 1 --progress "$TEMPLATE_REPO_URL" "$tmp/repo"; then
+      die "git clone failed. Check network access, or install the template manually:
+    git clone ${TEMPLATE_REPO_URL}
+    # then run build_app from the cloned directory"
+    fi
+    printf '\n'
+    src="$tmp/repo/templates/pure-appkit"
+  elif command -v curl >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1; then
+    printf '    method   : ZIP archive via curl\n'
+    printf '    note     : download progress is shown below; may take a few seconds\n\n'
+    log "Downloading archive..."
+    if ! curl -fL --progress-bar \
+      --connect-timeout 15 --max-time 120 \
+      -o "$tmp/repo.zip" "$TEMPLATE_REPO_ZIP"; then
+      die "Download failed. Check network access, or install the template manually:
+    git clone ${TEMPLATE_REPO_URL}"
+    fi
+    printf '\n'
+    log "Unpacking archive..."
+    if ! unzip -q "$tmp/repo.zip" -d "$tmp/unpacked"; then
+      die "Failed to unpack template archive"
+    fi
+    src="$(find "$tmp/unpacked" -type d -path '*/templates/pure-appkit' 2>/dev/null | head -n 1 || true)"
+  else
+    die "Template missing and no download tool available (need git, or curl+unzip).
+  Install manually:
+    git clone ${TEMPLATE_REPO_URL}"
+  fi
+
+  if [[ -z "${src:-}" || ! -f "$src/${T_PRODUCT}.xcodeproj/project.pbxproj" ]]; then
+    die "Downloaded tree is missing templates/pure-appkit (unexpected repo layout)"
+  fi
+
+  log "Installing template → ${TEMPLATE_DIR}"
+  mkdir -p "$(dirname "$TEMPLATE_DIR")"
+  # Stage into a sibling path, then move into place (avoids half-written tree)
+  rm -rf "$tmp/pure-appkit"
+  mkdir -p "$tmp/pure-appkit"
+  rsync -a "$src/" "$tmp/pure-appkit/"
+  rm -rf "$TEMPLATE_DIR"
+  mv "$tmp/pure-appkit" "$TEMPLATE_DIR"
+
+  if ! template_ok; then
+    die "Template install failed: $TEMPLATE_DIR still incomplete"
+  fi
+
+  # Drop traps after successful install (tmp cleaned by RETURN/EXIT handlers above)
+  trap - EXIT RETURN
+  rm -rf "$tmp"
+
+  log "Template ready"
+  printf '\n'
+}
+
 # Replace all occurrences of $from with $to in text files under a tree
 replace_in_tree() {
   local root="$1"
@@ -398,6 +489,9 @@ if [[ ${#POSITIONAL[@]} -gt 2 ]]; then
   die "Unexpected argument: ${POSITIONAL[2]}"
 fi
 
+# Fetch template before interactive Q&A so network work is visible early
+ensure_template
+
 # No name/org → full interactive Q&A mode
 if [[ -z "$PRODUCT_NAME" && -z "$ORG_ID" ]]; then
   run_interactive
@@ -424,8 +518,7 @@ OUTPUT_PARENT="${OUTPUT_PARENT/#\~/$HOME}"
 validate_product_name "$PRODUCT_NAME"
 validate_org_id "$ORG_ID"
 
-[[ -d "$TEMPLATE_DIR" ]] || die "Template not found: $TEMPLATE_DIR"
-[[ -f "$TEMPLATE_DIR/${T_PRODUCT}.xcodeproj/project.pbxproj" ]] || die "Template project.pbxproj missing"
+template_ok || die "Template not found or incomplete: $TEMPLATE_DIR"
 
 # Derived names
 PRODUCT_DASH="$(to_bundle_segment "$PRODUCT_NAME")"
