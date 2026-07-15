@@ -1,0 +1,540 @@
+#!/usr/bin/env bash
+#
+# Codeframe — build_app
+# Scaffold a pure-code macOS AppKit project from templates/pure-appkit
+#
+# Usage:
+#   ./build_app
+#   ./build_app --name "Cool Tool" --org com.acme --no-open
+#   ./build_app -n MyApp -i com.example -o ~/Projects
+#
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TEMPLATE_DIR="${SCRIPT_DIR}/templates/pure-appkit"
+
+# Template identity tokens (must match files under templates/pure-appkit)
+T_PRODUCT="Xcode Code Template"
+T_PRODUCT_DASH="Xcode-Code-Template"
+T_MODULE="Xcode_Code_Template"
+T_BUNDLE_ID="me.codecode.Xcode-Code-Template"
+T_BUNDLE_ID_TESTS="me.codecode.Xcode-Code-TemplateTests"
+T_BUNDLE_ID_UITESTS="me.codecode.Xcode-Code-TemplateUITests"
+
+# Defaults
+OUTPUT_PARENT="${SCRIPT_DIR}"
+DO_OPEN=1
+DO_BUILD=1
+DO_GIT=0
+PRODUCT_NAME=""
+ORG_ID=""
+INTERACTIVE=0
+OUTPUT_SET=0
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+
+usage() {
+  cat <<'EOF'
+Codeframe — pure-code macOS Xcode project scaffold
+
+Usage:
+  build_app                              Interactive Q&A mode
+  build_app [options]                    Named-parameter mode
+
+Create a pure-code macOS AppKit Xcode project from the local template.
+
+Required (named mode):
+  -n, --name NAME             Product Name (app / project display name)
+  -i, --org IDENTIFIER        Organization Identifier (Bundle ID prefix)
+
+Options:
+  -o, --output DIR            Parent directory for the new project
+                              (default: directory of this script)
+      --no-open               Do not open the project in Xcode after create
+      --no-build              Skip xcodebuild smoke test
+      --git                   Run git init in the new project
+  -h, --help                  Show this help
+
+Examples:
+  # Interactive — answer prompts, then generate
+  ./build_app
+
+  # Named parameters (recommended, more readable)
+  ./build_app --name "Cool Tool" --org com.acme --no-open
+  ./build_app -n MyApp -i com.example -o ~/Projects
+  ./build_app --name MyApp --org com.example --git --no-open
+
+Legacy positional form (still supported):
+  ./build_app "Cool Tool" com.acme --no-open
+EOF
+}
+
+log()  { printf '==> %s\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+trim() {
+  printf '%s' "$1" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//'
+}
+
+# Derive Bundle-ID / path-safe segment: keep [A-Za-z0-9.-], spaces → '-', collapse
+to_bundle_segment() {
+  local s="$1"
+  s="$(printf '%s' "$s" | sed -E 's/[[:space:]]+/-/g; s/[^A-Za-z0-9.-]/-/g; s/-+/-/g; s/^-+//; s/-+$//')"
+  printf '%s' "$s"
+}
+
+# Swift module name: keep [A-Za-z0-9_], everything else → '_', cannot start with digit
+to_module_name() {
+  local s="$1"
+  s="$(printf '%s' "$s" | sed -E 's/[^A-Za-z0-9_]/_/g; s/_+/_/g; s/^_+//; s/_+$//')"
+  if [[ "$s" =~ ^[0-9] ]]; then
+    s="_${s}"
+  fi
+  if [[ -z "$s" ]]; then
+    s="App"
+  fi
+  printf '%s' "$s"
+}
+
+# Soft validators used in interactive retry loops (print error, return 1)
+check_product_name() {
+  local name="$1"
+  if [[ -z "$name" ]]; then
+    printf '  Product Name cannot be empty.\n' >&2
+    return 1
+  fi
+  if [[ "$name" == *"/"* || "$name" == *"\\"* || "$name" == *":"* ]]; then
+    printf '  Product Name cannot contain / \\ or :\n' >&2
+    return 1
+  fi
+  if [[ "$name" == "." || "$name" == ".." ]]; then
+    printf '  Product Name is invalid.\n' >&2
+    return 1
+  fi
+  local byte_len char_len
+  byte_len="$(printf '%s' "$name" | wc -c | tr -d ' ')"
+  char_len="$(printf '%s' "$name" | wc -m | tr -d ' ')"
+  if [[ "$byte_len" -ne "$char_len" ]]; then
+    warn "Product Name contains non-ASCII characters; Bundle ID / module name will be sanitized"
+  fi
+  return 0
+}
+
+check_org_id() {
+  local org="$1"
+  if [[ -z "$org" ]]; then
+    printf '  Organization Identifier cannot be empty.\n' >&2
+    return 1
+  fi
+  if ! [[ "$org" =~ ^[A-Za-z]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]; then
+    printf '  Must look like reverse DNS, e.g. com.example\n' >&2
+    return 1
+  fi
+  return 0
+}
+
+validate_product_name() {
+  check_product_name "$1" || die "Invalid Product Name: $1"
+}
+
+validate_org_id() {
+  check_org_id "$1" || die "Invalid Organization Identifier: $1"
+}
+
+ask() {
+  # ask "Prompt" varname [default]
+  local prompt="$1"
+  local __var="$2"
+  local default="${3-}"
+  local reply
+  if [[ -n "$default" ]]; then
+    printf '%s [%s]: ' "$prompt" "$default"
+  else
+    printf '%s: ' "$prompt"
+  fi
+  IFS= read -r reply || true
+  reply="$(trim "${reply}")"
+  if [[ -z "$reply" && -n "$default" ]]; then
+    reply="$default"
+  fi
+  printf -v "$__var" '%s' "$reply"
+}
+
+ask_yes_no() {
+  # ask_yes_no "Prompt" varname default_y_or_n
+  local prompt="$1"
+  local __var="$2"
+  local default="$3"
+  local hint reply
+  if [[ "$default" == "y" ]]; then
+    hint="Y/n"
+  else
+    hint="y/N"
+  fi
+  printf '%s (%s): ' "$prompt" "$hint"
+  IFS= read -r reply || true
+  reply="$(trim "${reply}" | tr '[:upper:]' '[:lower:]')"
+  if [[ -z "$reply" ]]; then
+    reply="$default"
+  fi
+  case "$reply" in
+    y|yes) printf -v "$__var" '1' ;;
+    n|no)  printf -v "$__var" '0' ;;
+    *)
+      if [[ "$default" == "y" ]]; then
+        printf -v "$__var" '1'
+      else
+        printf -v "$__var" '0'
+      fi
+      ;;
+  esac
+}
+
+run_interactive() {
+  INTERACTIVE=1
+  cat <<'EOF'
+
+╔══════════════════════════════════════════════════╗
+║         Codeframe — Pure-code macOS App          ║
+║     AppKit · main.swift · no Storyboard/SwiftUI  ║
+╚══════════════════════════════════════════════════╝
+
+Answer the questions below. Press Enter to use a default when shown.
+
+EOF
+
+  # Product Name
+  while true; do
+    ask "1) Product Name (e.g. Cool Tool)" PRODUCT_NAME
+    if check_product_name "$PRODUCT_NAME"; then
+      break
+    fi
+  done
+
+  # Organization Identifier
+  while true; do
+    ask "2) Organization Identifier (e.g. com.acme)" ORG_ID
+    if check_org_id "$ORG_ID"; then
+      break
+    fi
+  done
+
+  # Output directory
+  local out_reply
+  ask "3) Output parent directory" out_reply "$OUTPUT_PARENT"
+  if [[ -n "$out_reply" ]]; then
+    OUTPUT_PARENT="$out_reply"
+    OUTPUT_SET=1
+  fi
+
+  # Expand ~
+  OUTPUT_PARENT="${OUTPUT_PARENT/#\~/$HOME}"
+
+  ask_yes_no "4) Open in Xcode when done?" DO_OPEN y
+  ask_yes_no "5) Run smoke build (xcodebuild)?" DO_BUILD y
+  ask_yes_no "6) git init the new project?" DO_GIT n
+
+  # Preview derived values
+  local preview_dash preview_module preview_bundle preview_dir
+  preview_dash="$(to_bundle_segment "$PRODUCT_NAME")"
+  preview_module="$(to_module_name "$PRODUCT_NAME")"
+  preview_bundle="${ORG_ID}.${preview_dash}"
+  preview_dir="${OUTPUT_PARENT}/${PRODUCT_NAME}"
+
+  cat <<EOF
+
+──────────────── summary ────────────────
+  Product Name : ${PRODUCT_NAME}
+  Module Name  : ${preview_module}
+  Bundle ID    : ${preview_bundle}
+  Output       : ${preview_dir}
+  Open Xcode   : $([[ "$DO_OPEN" -eq 1 ]] && echo yes || echo no)
+  Smoke build  : $([[ "$DO_BUILD" -eq 1 ]] && echo yes || echo no)
+  git init     : $([[ "$DO_GIT" -eq 1 ]] && echo yes || echo no)
+─────────────────────────────────────────
+
+EOF
+
+  local confirm
+  ask_yes_no "Create this project now?" confirm y
+  if [[ "$confirm" -ne 1 ]]; then
+    printf 'Cancelled.\n'
+    exit 0
+  fi
+  printf '\n'
+}
+
+# Replace all occurrences of $from with $to in text files under a tree
+replace_in_tree() {
+  local root="$1"
+  local from="$2"
+  local to="$3"
+
+  [[ "$from" == "$to" ]] && return 0
+  [[ -z "$from" ]] && return 0
+
+  local f
+  while IFS= read -r -d '' f; do
+    if grep -qF -- "$from" "$f" 2>/dev/null; then
+      FROM="$from" TO="$to" perl -pi -e 's/\Q$ENV{FROM}\E/$ENV{TO}/g' -- "$f"
+    fi
+  done < <(
+    find "$root" -type f \
+      ! -path '*/xcuserdata/*' \
+      ! -name '.DS_Store' \
+      ! -name '*.png' \
+      ! -name '*.jpg' \
+      ! -name '*.jpeg' \
+      ! -name '*.gif' \
+      ! -name '*.pdf' \
+      ! -name '*.icns' \
+      ! -name '*.car' \
+      -print0
+  )
+}
+
+# Rename files/dirs whose names contain a token (deepest paths first)
+rename_paths_containing() {
+  local root="$1"
+  local from="$2"
+  local to="$3"
+
+  [[ "$from" == "$to" ]] && return 0
+  [[ -z "$from" ]] && return 0
+
+  local p parent base newbase dest
+  while IFS= read -r -d '' p; do
+    [[ -e "$p" ]] || continue
+    parent="$(dirname "$p")"
+    base="$(basename "$p")"
+    # Avoid ${base//"$from"/"$to"} — nested quotes become literal characters in bash.
+    newbase="$(BASE="$base" FROM="$from" TO="$to" perl -e '$_=$ENV{BASE}; s/\Q$ENV{FROM}\E/$ENV{TO}/g; print')"
+    [[ "$base" == "$newbase" ]] && continue
+    dest="${parent}/${newbase}"
+    if [[ -e "$dest" ]]; then
+      die "Cannot rename to existing path: $dest"
+    fi
+    mv "$p" "$dest"
+  done < <(
+    find "$root" \( -name "*${from}*" \) -print0 \
+      | perl -0 -ne 'push @a, $_; END { print sort { length($b) <=> length($a) } @a }'
+  )
+}
+
+# ── parse args ───────────────────────────────────────────────────────────────
+
+POSITIONAL=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -n|--name)
+      [[ $# -ge 2 ]] || die "$1 requires a value (e.g. --name \"Cool Tool\")"
+      PRODUCT_NAME="$2"
+      shift 2
+      ;;
+    -i|--org|--organization|--org-id|--identifier)
+      [[ $# -ge 2 ]] || die "$1 requires a value (e.g. --org com.acme)"
+      ORG_ID="$2"
+      shift 2
+      ;;
+    -o|--output)
+      [[ $# -ge 2 ]] || die "$1 requires a directory argument"
+      OUTPUT_PARENT="$2"
+      OUTPUT_SET=1
+      shift 2
+      ;;
+    --no-open)
+      DO_OPEN=0
+      shift
+      ;;
+    --no-build)
+      DO_BUILD=0
+      shift
+      ;;
+    --git)
+      DO_GIT=1
+      shift
+      ;;
+    --)
+      shift
+      while [[ $# -gt 0 ]]; do
+        POSITIONAL+=("$1")
+        shift
+      done
+      break
+      ;;
+    -*)
+      die "Unknown option: $1 (try --help)"
+      ;;
+    *)
+      POSITIONAL+=("$1")
+      shift
+      ;;
+  esac
+done
+
+# Legacy positional: build_app "Name" org.id
+if [[ ${#POSITIONAL[@]} -gt 0 ]]; then
+  if [[ -z "$PRODUCT_NAME" ]]; then
+    PRODUCT_NAME="${POSITIONAL[0]}"
+  elif [[ -n "${POSITIONAL[0]-}" ]]; then
+    die "Product Name already set; unexpected argument: ${POSITIONAL[0]}"
+  fi
+fi
+if [[ ${#POSITIONAL[@]} -gt 1 ]]; then
+  if [[ -z "$ORG_ID" ]]; then
+    ORG_ID="${POSITIONAL[1]}"
+  else
+    die "Organization Identifier already set; unexpected argument: ${POSITIONAL[1]}"
+  fi
+fi
+if [[ ${#POSITIONAL[@]} -gt 2 ]]; then
+  die "Unexpected argument: ${POSITIONAL[2]}"
+fi
+
+# No name/org → full interactive Q&A mode
+if [[ -z "$PRODUCT_NAME" && -z "$ORG_ID" ]]; then
+  run_interactive
+else
+  # Partial CLI: fill only what is missing (short prompts)
+  if [[ -z "$PRODUCT_NAME" ]]; then
+    while true; do
+      ask "Product Name (e.g. Cool Tool)" PRODUCT_NAME
+      check_product_name "$PRODUCT_NAME" && break
+    done
+  fi
+  if [[ -z "$ORG_ID" ]]; then
+    while true; do
+      ask "Organization Identifier (e.g. com.acme)" ORG_ID
+      check_org_id "$ORG_ID" && break
+    done
+  fi
+fi
+
+PRODUCT_NAME="$(trim "$PRODUCT_NAME")"
+ORG_ID="$(trim "$ORG_ID")"
+OUTPUT_PARENT="${OUTPUT_PARENT/#\~/$HOME}"
+
+validate_product_name "$PRODUCT_NAME"
+validate_org_id "$ORG_ID"
+
+[[ -d "$TEMPLATE_DIR" ]] || die "Template not found: $TEMPLATE_DIR"
+[[ -f "$TEMPLATE_DIR/${T_PRODUCT}.xcodeproj/project.pbxproj" ]] || die "Template project.pbxproj missing"
+
+# Derived names
+PRODUCT_DASH="$(to_bundle_segment "$PRODUCT_NAME")"
+[[ -n "$PRODUCT_DASH" ]] || die "Product Name produces an empty Bundle ID segment"
+MODULE_NAME="$(to_module_name "$PRODUCT_NAME")"
+BUNDLE_ID="${ORG_ID}.${PRODUCT_DASH}"
+BUNDLE_ID_TESTS="${BUNDLE_ID}Tests"
+BUNDLE_ID_UITESTS="${BUNDLE_ID}UITests"
+
+PROJECT_DIR="${OUTPUT_PARENT}/${PRODUCT_NAME}"
+
+if [[ -e "$PROJECT_DIR" ]]; then
+  die "Target already exists: $PROJECT_DIR"
+fi
+
+mkdir -p "$OUTPUT_PARENT"
+
+log "Creating project"
+printf '    Product Name : %s\n' "$PRODUCT_NAME"
+printf '    Module Name  : %s\n' "$MODULE_NAME"
+printf '    Bundle ID    : %s\n' "$BUNDLE_ID"
+printf '    Output       : %s\n' "$PROJECT_DIR"
+
+# ── copy template ────────────────────────────────────────────────────────────
+
+log "Copying template"
+mkdir -p "$PROJECT_DIR"
+rsync -a \
+  --exclude 'xcuserdata/' \
+  --exclude '.DS_Store' \
+  --exclude 'DerivedData/' \
+  --exclude '*.xcuserstate' \
+  --exclude '.git/' \
+  "${TEMPLATE_DIR}/" "${PROJECT_DIR}/"
+
+# ── content replace (longest / most specific first) ──────────────────────────
+
+log "Rewriting identifiers"
+
+replace_in_tree "$PROJECT_DIR" "$T_BUNDLE_ID_UITESTS" "$BUNDLE_ID_UITESTS"
+replace_in_tree "$PROJECT_DIR" "$T_BUNDLE_ID_TESTS" "$BUNDLE_ID_TESTS"
+replace_in_tree "$PROJECT_DIR" "$T_BUNDLE_ID" "$BUNDLE_ID"
+replace_in_tree "$PROJECT_DIR" "$T_MODULE" "$MODULE_NAME"
+replace_in_tree "$PROJECT_DIR" "$T_PRODUCT_DASH" "$PRODUCT_DASH"
+replace_in_tree "$PROJECT_DIR" "$T_PRODUCT" "$PRODUCT_NAME"
+
+# ── path renames (deepest first; longest token first) ────────────────────────
+
+log "Renaming paths"
+rename_paths_containing "$PROJECT_DIR" "$T_MODULE" "$MODULE_NAME"
+rename_paths_containing "$PROJECT_DIR" "$T_PRODUCT" "$PRODUCT_NAME"
+
+# ── optional git ─────────────────────────────────────────────────────────────
+
+if [[ "$DO_GIT" -eq 1 ]]; then
+  log "Initializing git repository"
+  (
+    cd "$PROJECT_DIR"
+    git init -q
+    if [[ ! -f .gitignore ]]; then
+      cat > .gitignore <<'GI'
+.DS_Store
+xcuserdata/
+DerivedData/
+build/
+*.xcuserstate
+GI
+    fi
+  )
+fi
+
+# ── smoke build ──────────────────────────────────────────────────────────────
+
+XCODEPROJ="${PROJECT_DIR}/${PRODUCT_NAME}.xcodeproj"
+[[ -d "$XCODEPROJ" ]] || die "Expected project missing after rename: $XCODEPROJ"
+
+if [[ "$DO_BUILD" -eq 1 ]]; then
+  if ! command -v xcodebuild >/dev/null 2>&1; then
+    warn "xcodebuild not found; skipping smoke build"
+  else
+    log "Smoke-building with xcodebuild"
+    if xcodebuild \
+      -project "$XCODEPROJ" \
+      -scheme "$PRODUCT_NAME" \
+      -configuration Debug \
+      -destination 'platform=macOS' \
+      build \
+      >/tmp/build_app_xcodebuild.log 2>&1; then
+      log "Build succeeded"
+    else
+      printf '\n--- xcodebuild log (tail) ---\n' >&2
+      tail -n 80 /tmp/build_app_xcodebuild.log >&2 || true
+      die "Smoke build failed. Project left at: $PROJECT_DIR (see /tmp/build_app_xcodebuild.log)"
+    fi
+  fi
+fi
+
+# ── open ─────────────────────────────────────────────────────────────────────
+
+if [[ "$DO_OPEN" -eq 1 ]]; then
+  if command -v open >/dev/null 2>&1; then
+    log "Opening in Xcode"
+    open "$XCODEPROJ"
+  else
+    warn "'open' not available; open manually: $XCODEPROJ"
+  fi
+fi
+
+log "Done"
+printf '\nProject ready:\n  %s\n\n' "$PROJECT_DIR"
+printf 'Next:\n  open "%s"\n  # or: xcodebuild -project "%s" -scheme "%s" build\n' \
+  "$XCODEPROJ" "$XCODEPROJ" "$PRODUCT_NAME"
