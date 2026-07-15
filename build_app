@@ -29,6 +29,7 @@ OUTPUT_PARENT="${SCRIPT_DIR}"
 DO_OPEN=1
 DO_BUILD=1
 DO_GIT=0
+DO_DELETE_TEMPLATES=0
 PRODUCT_NAME=""
 ORG_ID=""
 INTERACTIVE=0
@@ -58,6 +59,7 @@ Options:
       --no-open               Do not open the project in Xcode after create
       --no-build              Skip xcodebuild smoke test
       --git                   Run git init in the new project
+      --delete-templates      Remove templates/ next to this script after success
   -h, --help                  Show this help
 
 Examples:
@@ -68,6 +70,7 @@ Examples:
   ./build_app --name "Cool Tool" --org com.acme --no-open
   ./build_app -n MyApp -i com.example -o ~/Projects
   ./build_app --name MyApp --org com.example --git --no-open
+  ./build_app -n MyApp -i com.example --delete-templates --no-open
 
 Legacy positional form (still supported):
   ./build_app "Cool Tool" com.acme --no-open
@@ -239,6 +242,8 @@ EOF
   ask_yes_no "4) Open in Xcode when done?" DO_OPEN y
   ask_yes_no "5) Run smoke build (xcodebuild)?" DO_BUILD y
   ask_yes_no "6) git init the new project?" DO_GIT n
+  # Cleanup: one-shot users often only need the new app, not the scaffold tree
+  ask_yes_no "7) Delete templates/ after create? (keeps only your new project)" DO_DELETE_TEMPLATES n
 
   # Preview derived values
   local preview_dash preview_module preview_bundle preview_dir
@@ -257,6 +262,7 @@ EOF
   Open Xcode   : $([[ "$DO_OPEN" -eq 1 ]] && echo yes || echo no)
   Smoke build  : $([[ "$DO_BUILD" -eq 1 ]] && echo yes || echo no)
   git init     : $([[ "$DO_GIT" -eq 1 ]] && echo yes || echo no)
+  Del templates: $([[ "$DO_DELETE_TEMPLATES" -eq 1 ]] && echo yes || echo no)
 ─────────────────────────────────────────
 
 EOF
@@ -452,6 +458,10 @@ while [[ $# -gt 0 ]]; do
       DO_GIT=1
       shift
       ;;
+    --delete-templates)
+      DO_DELETE_TEMPLATES=1
+      shift
+      ;;
     --)
       shift
       while [[ $# -gt 0 ]]; do
@@ -624,6 +634,27 @@ if [[ "$DO_OPEN" -eq 1 ]]; then
     open "$XCODEPROJ"
   else
     warn "'open' not available; open manually: $XCODEPROJ"
+  fi
+fi
+
+# ── optional cleanup: remove templates/ after successful scaffold ────────────
+
+if [[ "$DO_DELETE_TEMPLATES" -eq 1 ]]; then
+  local_templates="${SCRIPT_DIR}/templates"
+  if [[ -d "$local_templates" ]]; then
+    # Safety: never delete if the new project lives inside templates/
+    case "$PROJECT_DIR" in
+      "$local_templates"|"$local_templates"/*)
+        warn "Skip deleting templates/: new project is inside ${local_templates}"
+        ;;
+      *)
+        log "Removing templates/ (scaffold no longer needed)"
+        rm -rf "$local_templates"
+        printf '    removed : %s\n' "$local_templates"
+        ;;
+    esac
+  else
+    warn "templates/ already absent: $local_templates"
   fi
 fi
 

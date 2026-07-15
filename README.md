@@ -61,8 +61,10 @@ Runs a Q&A wizard:
 4. Open in Xcode?  
 5. Smoke build?  
 6. git init?  
+7. Delete `templates/` after create? (default: no)
 
-Shows a summary → confirm → generates the app.
+Shows a summary → confirm → generates the app.  
+Step 7 is for one-shot use: keep only the new project and drop the scaffold tree.
 
 ### Named parameters (recommended for scripts)
 
@@ -70,6 +72,7 @@ Shows a summary → confirm → generates the app.
 ./build_app --name "Cool Tool" --org com.acme --no-open
 ./build_app -n MyApp -i com.example -o ~/Projects
 ./build_app --name MyApp --org com.example --git --no-open
+./build_app -n MyApp -i com.example --delete-templates --no-open
 ```
 
 | Flag | Meaning | Example |
@@ -80,6 +83,7 @@ Shows a summary → confirm → generates the app.
 | `--no-open` | Do not open Xcode | |
 | `--no-build` | Skip xcodebuild check | |
 | `--git` | `git init` after create | |
+| `--delete-templates` | Remove `templates/` after success | |
 
 ### Legacy positional (still works)
 
